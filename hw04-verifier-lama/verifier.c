@@ -3,38 +3,29 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Все флаги разметки байтов кода храним в одном массиве
 enum {
     FLAG_REACHABLE = 1u << 0,
     FLAG_START     = 1u << 1,
-    FLAG_MID       = 1u << 2
+    FLAG_MID       = 1u << 2,
+    FLAG_FUNC      = 1u << 3,
+    FLAG_CBEGIN    = 1u << 4
 };
 
-// Состояние стека перед инструкцией.
-// ref_mask помечает слоты со ссылками от LDA, чтобы в STA понимать, снимать 2 элемента или 3
 typedef struct {
-    int depth;
-    uint64_t ref_mask;
+    int16_t depth;
+    uint32_t ref_mask;
 } stack_state;
 
+// Единая компактная запись на байт кода
 typedef struct {
-    uint32_t entry_ip;
-    bool is_cbegin;
-    int32_t nargs;
-    int32_t nlocals;
-    int max_stack;
-} func_info;
-
-typedef struct {
-    uint8_t *flags;
-    stack_state *states;
-    int *owner_func;
-    int *func_id_at;
-    func_info *funcs;
-    uint32_t *worklist;
-    size_t sp;
-    int func_count;
-} verify_ctx;
+    uint8_t  flags;
+    uint8_t  pad;
+    int16_t  depth;      // глубина стека перед инструкцией
+    uint32_t entry_ip;   // смещение начала функции, которой принадлежит инструкция
+    uint32_t ref_mask;   // битовая маска ссылок от LDA на стеке
+    int16_t  nargs;      // для точки входа функции: число аргументов
+    uint16_t nlocals;    // для точки входа функции: число локальных переменных
+} byte_info;
 
 static inline uint8_t read_byte(const bytefile *bf, uint32_t *cursor, uint32_t insn_ip) {
     if (*cursor >= bf->code_size) {
@@ -77,27 +68,39 @@ static inline void check_non_negative(int32_t val, const char *what, uint32_t in
 }
 
 static inline bool slot_is_ref(stack_state st, int pos) {
-    if (pos < 0 || pos >= 64) return false;
-    return (st.ref_mask & (1ULL << pos)) != 0;
+    if (pos < 0 || pos >= 32) return false;
+    return (st.ref_mask & (1u << pos)) != 0;
 }
 
 static inline void slot_set_ref(stack_state *st, int pos, bool is_ref, uint32_t ip) {
     if (pos < 0) return;
-    if (pos >= 64) {
+    if (pos >= 32) {
         if (is_ref) {
-            vm_error("LDA on stack depth %d (>= 64) is not supported at offset 0x%x", pos + 1, ip);
+            vm_error("LDA on stack depth %d (>= 32) is not supported at offset 0x%x", pos + 1, ip);
         }
         return;
     }
-    if (is_ref) st->ref_mask |= (1ULL << pos);
-    else st->ref_mask &= ~(1ULL << pos);
+    if (is_ref) st->ref_mask |= (1u << pos);
+    else st->ref_mask &= ~(1u << pos);
 }
 
-// Проверяем, что функция начинается с BEGIN/CBEGIN, и сохраняем её параметры
-static int register_func(const bytefile *bf, verify_ctx *ctx, uint32_t entry_ip,
-                         int32_t expected_args, bool is_direct_call, uint32_t caller_ip) {
-    int fid = ctx->func_id_at[entry_ip];
-    if (fid == -1) {
+static inline void update_max_stack(const bytefile *bf, uint32_t entry_ip, int depth) {
+    uint16_t cur_max;
+    memcpy(&cur_max, bf->code_ptr + entry_ip + 7, sizeof(uint16_t));
+    if (depth > (int)cur_max) {
+        if (depth > 0xFFFF) {
+            vm_error("Function at 0x%x requires stack depth %d exceeding 16-bit half-word",
+                     entry_ip, depth);
+        }
+        uint16_t new_max = (uint16_t)depth;
+        memcpy(bf->code_ptr + entry_ip + 7, &new_max, sizeof(uint16_t));
+    }
+}
+
+// Проверяем заголовок функции (BEGIN/CBEGIN) на месте и сохраняем метаданные прямо в info[entry_ip]
+static void ensure_func(bytefile *bf, byte_info *info, uint32_t entry_ip,
+                        int32_t expected_args, bool is_direct_call, uint32_t caller_ip) {
+    if (!(info[entry_ip].flags & FLAG_FUNC)) {
         uint32_t cursor = entry_ip;
         uint8_t op = read_byte(bf, &cursor, entry_ip);
         if (op != OP_BEGIN && op != OP_CBEGIN) {
@@ -109,32 +112,32 @@ static int register_func(const bytefile *bf, verify_ctx *ctx, uint32_t entry_ip,
         check_non_negative(nargs, "nargs", entry_ip);
         check_non_negative(nlocals, "nlocals", entry_ip);
 
-        // Иначе не влезет в младшее полуслово при упаковке
+        if (nargs > 0x7FFF) {
+            vm_error("Too many arguments (%d) in BEGIN at offset 0x%x", nargs, entry_ip);
+        }
         if (nlocals > 0xFFFF) {
             vm_error("Too many locals (%d) in BEGIN at offset 0x%x", nlocals, entry_ip);
         }
 
-        fid = ctx->func_count++;
-        ctx->func_id_at[entry_ip] = fid;
-        ctx->funcs[fid].entry_ip = entry_ip;
-        ctx->funcs[fid].is_cbegin = (op == OP_CBEGIN);
-        ctx->funcs[fid].nargs = nargs;
-        ctx->funcs[fid].nlocals = nlocals;
-        ctx->funcs[fid].max_stack = 0;
+        info[entry_ip].flags |= FLAG_FUNC | (op == OP_CBEGIN ? FLAG_CBEGIN : 0);
+        info[entry_ip].nargs = (int16_t)nargs;
+        info[entry_ip].nlocals = (uint16_t)nlocals;
+
+        // Сразу обнуляем старшее полуслово параметра nlocals в байткоде (там будем копить max_stack)
+        uint32_t packed = (uint32_t)nlocals & 0xFFFFu;
+        memcpy(bf->code_ptr + entry_ip + 5, &packed, sizeof(uint32_t));
     }
 
-    func_info *fn = &ctx->funcs[fid];
-    if (is_direct_call && fn->is_cbegin) {
+    if (is_direct_call && (info[entry_ip].flags & FLAG_CBEGIN)) {
         vm_error("Direct CALL at 0x%x to closure function CBEGIN at 0x%x", caller_ip, entry_ip);
     }
-    if (expected_args != -1 && fn->nargs != expected_args) {
+    if (expected_args != -1 && info[entry_ip].nargs != expected_args) {
         vm_error("Arity mismatch for function 0x%x called at 0x%x: expected %d, got %d",
-                 entry_ip, caller_ip, fn->nargs, expected_args);
+                 entry_ip, caller_ip, (int)info[entry_ip].nargs, expected_args);
     }
-    return fid;
 }
 
-static void check_var_access(const bytefile *bf, const func_info *fn,
+static void check_var_access(const bytefile *bf, const byte_info *fn_info,
                              uint8_t loc, int32_t idx, uint32_t insn_ip) {
     check_non_negative(idx, "variable index", insn_ip);
 
@@ -145,17 +148,17 @@ static void check_var_access(const bytefile *bf, const func_info *fn,
             }
             break;
         case VAR_LOCAL:
-            if (idx >= fn->nlocals) {
+            if (idx >= (int32_t)fn_info->nlocals) {
                 vm_error("Local variable index %d out of bounds at offset 0x%x", idx, insn_ip);
             }
             break;
         case VAR_ARG:
-            if (idx >= fn->nargs) {
+            if (idx >= (int32_t)fn_info->nargs) {
                 vm_error("Argument index %d out of bounds at offset 0x%x", idx, insn_ip);
             }
             break;
         case VAR_CLOSURE:
-            if (!fn->is_cbegin) {
+            if (!(fn_info->flags & FLAG_CBEGIN)) {
                 vm_error("Closure variable access in non-closure function at offset 0x%x", insn_ip);
             }
             break;
@@ -164,56 +167,53 @@ static void check_var_access(const bytefile *bf, const func_info *fn,
     }
 }
 
-// Помечаем до добавления в стек, а если адрес уже посещали - сверяем глубину стека
-static inline void mark_and_propagate(verify_ctx *ctx, uint32_t target_ip, int func_id,
+static inline void mark_and_propagate(byte_info *info, uint32_t *worklist, size_t *sp,
+                                      uint32_t target_ip, uint32_t entry_ip,
                                       stack_state st, bool is_func_entry, uint32_t from_ip) {
-    uint32_t entry_ip = ctx->funcs[func_id].entry_ip;
     if (!is_func_entry && target_ip == entry_ip) {
         vm_error("Jump or fallthrough to function entry 0x%x from 0x%x", target_ip, from_ip);
     }
-    if (ctx->flags[target_ip] & FLAG_MID) {
+    if (info[target_ip].flags & FLAG_MID) {
         vm_error("Jump into the middle of instruction at offset 0x%x (from 0x%x)", target_ip, from_ip);
     }
 
-    if (!(ctx->flags[target_ip] & FLAG_REACHABLE)) {
-        ctx->flags[target_ip] |= FLAG_REACHABLE;
-        ctx->owner_func[target_ip] = func_id;
-        ctx->states[target_ip] = st;
-        ctx->worklist[ctx->sp++] = target_ip;
+    if (!(info[target_ip].flags & FLAG_REACHABLE)) {
+        info[target_ip].flags |= FLAG_REACHABLE;
+        info[target_ip].entry_ip = entry_ip;
+        info[target_ip].depth = st.depth;
+        info[target_ip].ref_mask = st.ref_mask;
+        worklist[(*sp)++] = target_ip;
     } else {
-        if (ctx->owner_func[target_ip] != func_id) {
+        if (info[target_ip].entry_ip != entry_ip) {
             vm_error("Control flow merge between different functions at 0x%x (from 0x%x)",
                      target_ip, from_ip);
         }
-        if (ctx->states[target_ip].depth != st.depth) {
+        if (info[target_ip].depth != st.depth) {
             vm_error("Stack depth mismatch at control flow merge 0x%x: %d vs %d (from 0x%x)",
-                     target_ip, ctx->states[target_ip].depth, st.depth, from_ip);
+                     target_ip, (int)info[target_ip].depth, (int)st.depth, from_ip);
         }
-        if (ctx->states[target_ip].ref_mask != st.ref_mask) {
+        if (info[target_ip].ref_mask != st.ref_mask) {
             vm_error("Stack reference mask mismatch at control flow merge 0x%x (from 0x%x)",
                      target_ip, from_ip);
         }
     }
 }
 
-// Обходит достижимый код от публичных символов, проверяет стек и патчит [c]begin
-uint32_t verify_bytecode(bytefile *bf) {
+// Однопроходное построение транзитивного замыкания графа потока управления в памяти ВМ
+uint32_t verify_bytecode(bytefile *bf, void *info_buf, size_t info_buf_size,
+                         void *worklist_buf, size_t worklist_buf_size) {
     uint32_t code_size = bf->code_size;
 
-    verify_ctx ctx = {0};
-    ctx.flags = (uint8_t *)checked_calloc(code_size, sizeof(uint8_t));
-    ctx.states = (stack_state *)checked_malloc((size_t)code_size * sizeof(stack_state));
-    ctx.owner_func = (int *)checked_malloc((size_t)code_size * sizeof(int));
-    ctx.func_id_at = (int *)checked_malloc((size_t)code_size * sizeof(int));
-    ctx.funcs = (func_info *)checked_malloc((size_t)code_size * sizeof(func_info));
-    ctx.worklist = (uint32_t *)checked_malloc((size_t)code_size * sizeof(uint32_t));
-
-    for (uint32_t i = 0; i < code_size; ++i) {
-        ctx.states[i].depth = -1;
-        ctx.states[i].ref_mask = 0;
-        ctx.owner_func[i] = -1;
-        ctx.func_id_at[i] = -1;
+    if ((size_t)code_size * sizeof(byte_info) > info_buf_size ||
+        (size_t)code_size * sizeof(uint32_t) > worklist_buf_size) {
+        vm_error("Code size %u exceeds verifier buffer capacity", code_size);
     }
+
+    byte_info *info = (byte_info *)info_buf;
+    uint32_t *worklist = (uint32_t *)worklist_buf;
+    size_t sp = 0;
+
+    memset(info, 0, (size_t)code_size * sizeof(byte_info));
 
     bool found_main = false;
     uint32_t main_offset = 0;
@@ -231,28 +231,26 @@ uint32_t verify_bytecode(bytefile *bf) {
             main_offset = pub_off;
         }
 
-        int fid = register_func(bf, &ctx, pub_off, exp_args, is_main, pub_off);
-        mark_and_propagate(&ctx, pub_off, fid, empty_stack, true, pub_off);
+        ensure_func(bf, info, pub_off, exp_args, is_main, pub_off);
+        mark_and_propagate(info, worklist, &sp, pub_off, pub_off, empty_stack, true, pub_off);
     }
 
     if (!found_main) {
         vm_error("Public function 'main' not found");
     }
 
-    while (ctx.sp > 0) {
-        uint32_t ip = ctx.worklist[--ctx.sp];
-        int fid = ctx.owner_func[ip];
+    while (sp > 0) {
+        uint32_t ip = worklist[--sp];
+        uint32_t entry_ip = info[ip].entry_ip;
 
-        if (ctx.flags[ip] & FLAG_MID) {
+        if (info[ip].flags & FLAG_MID) {
             vm_error("Jump into the middle of instruction at offset 0x%x", ip);
         }
-        ctx.flags[ip] |= FLAG_START;
+        info[ip].flags |= FLAG_START;
 
-        stack_state cur_st = ctx.states[ip];
+        stack_state cur_st = { info[ip].depth, info[ip].ref_mask };
         int cur_depth = cur_st.depth;
-        if (cur_depth > ctx.funcs[fid].max_stack) {
-            ctx.funcs[fid].max_stack = cur_depth;
-        }
+        update_max_stack(bf, entry_ip, cur_depth);
 
         uint32_t cursor = ip;
         uint8_t op = read_byte(bf, &cursor, ip);
@@ -277,7 +275,7 @@ uint32_t verify_bytecode(bytefile *bf) {
                 vm_error("Unknown variable location in opcode 0x%02x at offset 0x%x", op, ip);
             }
             int32_t idx = read_int32(bf, &cursor, ip);
-            check_var_access(bf, &ctx.funcs[fid], l, idx, ip);
+            check_var_access(bf, &info[entry_ip], l, idx, ip);
             pop_cnt = (h == H_ST) ? 1 : 0;
             push_cnt = 1;
         } else if (h == H_PATT) {
@@ -305,7 +303,7 @@ uint32_t verify_bytecode(bytefile *bf) {
                     check_non_negative(n, "sexp arity", ip);
                     pop_cnt = n;
                     push_cnt = 1;
-                    temp_extra = 1; // место под тег перед Bsexp
+                    temp_extra = 1;
                     break;
                 }
 
@@ -348,7 +346,7 @@ uint32_t verify_bytecode(bytefile *bf) {
 
                 case OP_BEGIN:
                 case OP_CBEGIN:
-                    if (ip != ctx.funcs[fid].entry_ip) {
+                    if (ip != entry_ip) {
                         vm_error("Unexpected BEGIN/CBEGIN inside function body at offset 0x%x", ip);
                     }
                     (void)read_int32(bf, &cursor, ip);
@@ -363,14 +361,14 @@ uint32_t verify_bytecode(bytefile *bf) {
                     for (int32_t i = 0; i < n; ++i) {
                         uint8_t loc = read_byte(bf, &cursor, ip);
                         int32_t idx = read_int32(bf, &cursor, ip);
-                        check_var_access(bf, &ctx.funcs[fid], loc, idx, ip);
+                        check_var_access(bf, &info[entry_ip], loc, idx, ip);
                     }
 
-                    int callee_id = register_func(bf, &ctx, tgt, -1, false, ip);
-                    mark_and_propagate(&ctx, tgt, callee_id, empty_stack, true, ip);
+                    ensure_func(bf, info, tgt, -1, false, ip);
+                    mark_and_propagate(info, worklist, &sp, tgt, tgt, empty_stack, true, ip);
 
                     push_cnt = 1;
-                    temp_extra = n + 1; // на стеке временно собираются аргументы для Bclosure
+                    temp_extra = n + 1;
                     break;
                 }
 
@@ -387,8 +385,8 @@ uint32_t verify_bytecode(bytefile *bf) {
                     int32_t nargs = read_int32(bf, &cursor, ip);
                     check_non_negative(nargs, "call argc", ip);
 
-                    int callee_id = register_func(bf, &ctx, tgt, nargs, true, ip);
-                    mark_and_propagate(&ctx, tgt, callee_id, empty_stack, true, ip);
+                    ensure_func(bf, info, tgt, nargs, true, ip);
+                    mark_and_propagate(info, worklist, &sp, tgt, tgt, empty_stack, true, ip);
 
                     pop_cnt = nargs;
                     push_cnt = 1;
@@ -454,10 +452,10 @@ uint32_t verify_bytecode(bytefile *bf) {
 
         // Проверяем, что никто не прыгнул в середину текущей инструкции
         for (uint32_t inner = ip + 1; inner < cursor; ++inner) {
-            if (ctx.flags[inner] != 0) {
+            if (info[inner].flags != 0) {
                 vm_error("Jump into the middle of instruction at offset 0x%x", ip);
             }
-            ctx.flags[inner] |= FLAG_MID;
+            info[inner].flags |= FLAG_MID;
         }
 
         if (cur_depth < pop_cnt) {
@@ -468,11 +466,11 @@ uint32_t verify_bytecode(bytefile *bf) {
         int peak_depth = cur_depth + temp_extra;
         int next_depth = cur_depth - pop_cnt + push_cnt;
 
-        if (peak_depth > ctx.funcs[fid].max_stack) ctx.funcs[fid].max_stack = peak_depth;
-        if (next_depth > ctx.funcs[fid].max_stack) ctx.funcs[fid].max_stack = next_depth;
+        update_max_stack(bf, entry_ip, peak_depth);
+        update_max_stack(bf, entry_ip, next_depth);
 
         stack_state next_st = cur_st;
-        next_st.depth = next_depth;
+        next_st.depth = (int16_t)next_depth;
 
         if (op == OP_DUP) {
             bool top_ref = slot_is_ref(cur_st, cur_depth - 1);
@@ -488,43 +486,21 @@ uint32_t verify_bytecode(bytefile *bf) {
 
         if (next_depth <= 0) {
             next_st.ref_mask = 0;
-        } else if (next_depth < 64) {
-            next_st.ref_mask &= (1ULL << next_depth) - 1ULL;
+        } else if (next_depth < 32) {
+            next_st.ref_mask &= (1u << next_depth) - 1u;
         }
 
         if (has_jump) {
-            mark_and_propagate(&ctx, jump_target, fid, next_st, false, ip);
+            mark_and_propagate(info, worklist, &sp, jump_target, entry_ip, next_st, false, ip);
         }
 
         if (falls_through) {
             if (cursor >= code_size) {
                 vm_error("Control flow falls off the end of bytecode at offset 0x%x", ip);
             }
-            mark_and_propagate(&ctx, cursor, fid, next_st, false, ip);
+            mark_and_propagate(info, worklist, &sp, cursor, entry_ip, next_st, false, ip);
         }
     }
-
-    // Записываем посчитанную глубину стека в старшее полуслово второго параметра [c]begin
-    for (int i = 0; i < ctx.func_count; ++i) {
-        uint32_t entry = ctx.funcs[i].entry_ip;
-        int req_depth = ctx.funcs[i].max_stack;
-        int32_t nlocals = ctx.funcs[i].nlocals;
-
-        if (req_depth > 0xFFFF) {
-            vm_error("Function at 0x%x requires stack depth %d exceeding 16-bit half-word",
-                     entry, req_depth);
-        }
-
-        uint32_t packed = ((uint32_t)req_depth << 16) | ((uint32_t)nlocals & 0xFFFFu);
-        memcpy(bf->code_ptr + entry + 5, &packed, sizeof(uint32_t));
-    }
-
-    free(ctx.flags);
-    free(ctx.states);
-    free(ctx.owner_func);
-    free(ctx.func_id_at);
-    free(ctx.funcs);
-    free(ctx.worklist);
 
     return main_offset;
 }

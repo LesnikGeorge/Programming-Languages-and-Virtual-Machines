@@ -107,12 +107,10 @@ static inline void push_call_frame(int *csp, int ret_ip, int argc, aint *sp, int
 }
 
 __attribute__((noinline))
-static void eval(const bytefile *bf, uint32_t start_offset) {
-    // Границы стека передаем сборщику напрямую.
-    aint gc_operand_stack[OPERAND_STACK_CAPACITY];
+static void eval(const bytefile *bf, uint32_t start_offset, aint *gc_operand_stack) {
 
-    // Костыльно зануляем стек, иначе GC цепляет мусор в ячейке [sp - 1] и падает
-    memset(gc_operand_stack, 0, sizeof(gc_operand_stack));
+    // Очищаем память стека после работы верификатора
+    memset(gc_operand_stack, 0, OPERAND_STACK_CAPACITY * sizeof(aint));
 
     if (bf->global_area_size + 1024u >= (uint32_t)OPERAND_STACK_CAPACITY) {
         vm_error("Too many global variables (%u)", bf->global_area_size);
@@ -507,15 +505,21 @@ int main(int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
+    aint gc_operand_stack[OPERAND_STACK_CAPACITY];
+
     __gc_init();
     bytefile *bf = read_file(fname);
 
     struct timespec t0, t1, t2;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    uint32_t main_offset = verify_bytecode(bf);
+    uint32_t main_offset = verify_bytecode(
+        bf,
+        gc_operand_stack, sizeof(gc_operand_stack),
+        call_stack, sizeof(call_stack)
+    );
     clock_gettime(CLOCK_MONOTONIC, &t1);
 
-    eval(bf, main_offset);
+    eval(bf, main_offset, gc_operand_stack);
     clock_gettime(CLOCK_MONOTONIC, &t2);
 
     if (bench) {

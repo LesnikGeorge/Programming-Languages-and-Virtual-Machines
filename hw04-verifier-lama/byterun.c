@@ -29,18 +29,6 @@ _Noreturn void vm_error(const char *fmt, ...) {
     exit(EXIT_FAILURE);
 }
 
-void *checked_malloc(size_t size) {
-    void *ptr = malloc(size);
-    if (!ptr && size != 0) vm_error("Out of memory");
-    return ptr;
-}
-
-void *checked_calloc(size_t count, size_t size) {
-    void *ptr = calloc(count, size);
-    if (!ptr && count != 0 && size != 0) vm_error("Out of memory");
-    return ptr;
-}
-
 static inline const public_entry *get_public_entry(const bytefile *bf, uint32_t i) {
     if (i >= bf->public_symbols_number) {
         vm_error("Public symbol index %u out of bounds", i);
@@ -132,9 +120,10 @@ bytefile *read_file(const char *fname) {
     }
 
     uint64_t code_bytes = (uint64_t)file_size - header_and_tables;
-    if (code_bytes == 0) {
+    if (code_bytes == 0 || code_bytes > MAX_VERIFY_CODE_SIZE) {
         free(raw);
-        vm_error("Corrupted bytecode: empty code section");
+        vm_error("Corrupted or too large bytecode: code size %llu bytes",
+                 (unsigned long long)code_bytes);
     }
 
     bytefile *bf = (bytefile *)calloc(1, sizeof(bytefile));

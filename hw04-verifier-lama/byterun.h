@@ -101,8 +101,11 @@ typedef enum {
 
 _Noreturn void vm_error(const char *fmt, ...);
 
-void *checked_malloc(size_t size);
-void *checked_calloc(size_t count, size_t size);
+#define OPERAND_STACK_CAPACITY (256 * 1024)
+#define CALL_STACK_CAPACITY    (64 * 1024)
+#define MAX_VERIFY_CODE_SIZE   (128 * 1024)
+
+_Noreturn void vm_error(const char *fmt, ...);
 
 bytefile *read_file(const char *fname);
 void close_file(bytefile *bf);
@@ -111,6 +114,6 @@ uint32_t get_public_offset(const bytefile *bf, uint32_t i);
 const char *get_public_name(const bytefile *bf, uint32_t i);
 uint8_t get_public_flag(const bytefile *bf, uint32_t i);
 
-uint32_t verify_bytecode(bytefile *bf);
+uint32_t verify_bytecode(bytefile *bf, void *info_buf, size_t info_buf_size, void *worklist_buf, size_t worklist_buf_size);
 
 #endif
